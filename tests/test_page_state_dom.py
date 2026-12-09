@@ -123,6 +123,13 @@ class DOMTests(unittest.TestCase):
         self.page.frame_locator('iframe').locator('textarea').wait_for()
         self.assertEqual(wake.inspect_page(self.page)[0]["state"], "ready")
 
+    def test_hidden_outer_iframe_cannot_supply_ready_content(self):
+        inside = '<iframe srcdoc="' + html.escape(MAIN, quote=True) + '"></iframe>'
+        self.page.set_content('<iframe style="visibility:hidden" srcdoc="' +
+                              html.escape(inside, quote=True) + '"></iframe>')
+        self.page.frame_locator('iframe').frame_locator('iframe').locator('textarea').wait_for(state='attached')
+        self.assertEqual(wake.inspect_page(self.page)[0]["state"], "loading")
+
     def component_fixture(self, contents, *, testid="stCustomComponentV1", in_main=True):
         origin = "https://fixture.streamlit.app"
         component_path = "/~/+/component/example.quiz/index.html"
@@ -139,6 +146,17 @@ class DOMTests(unittest.TestCase):
         self.assertEqual(state["state"], "ready")
         self.assertIn("custom component", state["detail"])
 
+    def test_busy_app_parent_blocks_ready_component_until_its_spinner_clears(self):
+        self.component_fixture('<button>Start quiz</button>')
+        self.page.frame_locator('iframe').get_by_role('button').wait_for()
+        self.page.locator('[data-testid="stMainBlockContainer"]').evaluate(
+            """root => root.insertAdjacentHTML('beforeend', '<div data-testid="stSpinner">Loading</div>')""")
+        state = wake.inspect_page(self.page)[0]
+        self.assertEqual(state["state"], "loading")
+        self.assertIn("running or connecting", state["detail"])
+        self.page.locator('[data-testid="stSpinner"]').evaluate('spinner => spinner.remove()')
+        self.assertEqual(wake.inspect_page(self.page)[0]["state"], "ready")
+
     def test_blank_custom_component_is_not_ready(self):
         self.component_fixture('')
         self.assertEqual(wake.inspect_page(self.page)[0]["state"], "loading")
@@ -148,7 +166,7 @@ class DOMTests(unittest.TestCase):
     def test_unrelated_or_outside_main_iframe_does_not_qualify(self):
         for options in ({"testid": "not-a-streamlit-component"}, {"in_main": False}):
             with self.subTest(options=options):
-                self.component_fixture('<button>Unrelated button</button>', **options)
+                self.component_fixture(MAIN + '<button>Unrelated button</button>', **options)
                 self.assertEqual(wake.inspect_page(self.page)[0]["state"], "loading")
 
     def test_custom_component_error_or_loading_does_not_count_as_ready(self):

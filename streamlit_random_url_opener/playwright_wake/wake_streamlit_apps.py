@@ -18,7 +18,7 @@ from urllib.parse import urlsplit, urlunsplit
 SLEEP_TEXT = "This app has gone to sleep due to inactivity"
 WAKE_BUTTON_RE = re.compile(r"^Yes,\s*get this app back up!?$", re.IGNORECASE)
 DEFAULT_URLS_FILE = Path(__file__).with_name("urls.jsonc")
-RECHECK_TIMEOUT_MS = 30_000
+RECHECK_TIMEOUT_MS = 90_000
 
 # HTTP 200, the Cloud shell and "waking up" are not evidence of a ready app.
 PAGE_STATE_JS = r"""() => {
@@ -45,11 +45,11 @@ PAGE_STATE_JS = r"""() => {
   errors.push(...componentErrors);
   if (errors.length) return {state:'error', detail:errors.map(e => e.innerText).join(' ').slice(0,400)};
   if (wake || sleep) return {state:'sleep', wake, detail:'Cloud inactivity screen'};
-  if (text.includes('Your app is waking up')) return {state:'loading', detail:'Cloud is waking the app'};
+  if (text.includes('Your app is waking up')) return {state:'busy', detail:'Cloud is waking the app'};
   const busy = [...document.querySelectorAll(
     '[data-testid="stStatusWidget"], .stStatusWidget, [data-testid="stSpinner"]'
   )].some(e => visible(e) && (e.matches('[data-testid="stSpinner"]') || /running|connecting/i.test(e.innerText)));
-  if (busy) return {state:'loading', detail:'Streamlit is running or connecting'};
+  if (busy) return {state:'busy', detail:'Streamlit is running or connecting'};
   const roots = [...document.querySelectorAll(
     '[data-testid="stMainBlockContainer"], [data-testid="stAppViewBlockContainer"], '
     + '.main .block-container, .stMain .block-container, .stMainBlockContainer'
@@ -132,9 +132,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--randomize-order", action="store_true")
     parser.add_argument("--limit", type=int, default=0)
-    parser.add_argument("--recheck-first", type=int, choices=range(6), default=0,
-                        help="On a full sweep, revisit transient failures among the first N configured URLs.")
+    rechecks = parser.add_mutually_exclusive_group()
+    rechecks.add_argument("--recheck-first", type=int, choices=range(6), default=0,
+                          help="On a full sweep, revisit transient failures among the first N configured URLs.")
+    rechecks.add_argument("--recheck-all", action="store_true",
+                          help="On a full sweep, revisit every transient failure once through its public URL.")
     parser.add_argument("--only-url", action="append", default=[], help="Check only these registered URLs; repeatable.")
+    parser.add_argument("--public-only", action="store_true",
+                        help="Observe one public page for the full wake budget, without restarting its session.")
     parser.add_argument("--report-file", type=Path, help="JSON progress/results including unvisited URLs.")
     parser.add_argument("--max-delay-seconds", type=int, default=0)
     parser.add_argument("--navigation-timeout-ms", type=int, default=90_000)
@@ -223,28 +228,52 @@ def remaining_ms(deadline: float) -> int:
 
 
 def inspect_page(page: Any) -> tuple[dict[str, Any], Any]:
-    states: list[tuple[dict[str, Any], Any]] = []
+    states = []
+    busy_frames = set()
+    # A descendant's DOM can look visible even when its embedding iframe is hidden.
+    # Check each iframe host once per observation, including those of nested frames.
+    roles = {}
     for frame in page.frames:
         try:
-            state = frame.evaluate(PAGE_STATE_JS)
-            if (isinstance(state, dict) and state.get("state") == "loading"
-                    and getattr(frame, "parent_frame", None) is not None):
-                # Empty/about:blank placeholders and arbitrary child frames never qualify.
-                parts = urlsplit(frame.url)
-                if (parts.scheme == "https" and (parts.hostname or "").endswith(".streamlit.app")
-                        and re.match(r"^/(?:~/\+/)?component/", parts.path)
-                        and frame.frame_element().evaluate(COMPONENT_HOST_JS)):
-                    state = frame.evaluate(COMPONENT_STATE_JS)
-            if isinstance(state, dict):
-                states.append((state, frame))
+            ancestors = []
+            current = frame
+            while (parent := getattr(current, "parent_frame", None)) is not None:
+                if current not in roles:
+                    host = current.frame_element()
+                    try:
+                        role = "app" if host.is_visible() else None
+                        parts = urlsplit(current.url)
+                        if role and re.match(r"^/(?:~/\+/)?component/", parts.path):
+                            role = ("component" if parts.scheme == "https"
+                                    and (parts.hostname or "").endswith(".streamlit.app")
+                                    and host.evaluate(COMPONENT_HOST_JS) else None)
+                        roles[current] = role
+                    finally:
+                        host.dispose()
+                if roles[current] is None:
+                    break
+                ancestors.append(parent)
+                current = parent
+            else:
+                state = frame.evaluate(PAGE_STATE_JS)
+                if isinstance(state, dict):
+                    if state.get("state") == "loading" and roles.get(frame) == "component":
+                        state = frame.evaluate(COMPONENT_STATE_JS)
+                    if state.get("state") == "busy":
+                        busy_frames.add(frame)
+                    states.append((state, frame, ancestors))
         except Exception as exc:
             # The shell can replace a frame between enumeration and evaluation.
             if re.search(r"frame (?:was |has been )?detached|execution context was destroyed", str(exc), re.I):
                 continue
             return {"state": "error", "detail": "Frame inspection failed: " + trim(str(exc))}, frame
-    for wanted in ("error", "sleep", "ready", "loading"):
-        for state, frame in states:
+    for wanted in ("error", "sleep", "ready", "busy", "loading"):
+        for state, frame, ancestors in states:
             if state.get("state") == wanted:
+                if wanted == "ready" and not busy_frames.isdisjoint(ancestors):
+                    continue
+                if wanted == "busy":
+                    return {**state, "state": "loading"}, frame
                 return state, frame
     return {"state": "loading", "detail": "No accessible app frame yet"}, page
 
@@ -286,7 +315,10 @@ def wake_app(context: Any, app: AppUrl, args: argparse.Namespace, timeout_error:
     checked_url = app.url
     attempts = 0
     checks: list[RouteCheck] = []
-    routes = (app.url,) if public_only else (app.url, body_url(app.url), app.url)
+    # An automatic recheck has a shorter budget. A manual --public-only first
+    # visit also keeps a single page open, but uses the full configured budget.
+    single_public_page = public_only or getattr(args, "public_only", False)
+    routes = (app.url,) if single_public_page else (app.url, body_url(app.url), app.url)
     for attempt, url in enumerate(routes, 1):
         if remaining_ms(deadline) <= 0:
             break
@@ -336,6 +368,8 @@ def wake_app(context: Any, app: AppUrl, args: argparse.Namespace, timeout_error:
             final_status = state
         if client_error and url == app.url:
             break
+    if final_status == "body_only" and checks[-1].url == app.url:
+        detail = f"App body rendered. Final public visit returned {checks[-1].status} ({checks[-1].detail})."
     return WakeResult(app.name, app.url, final_status, trim(detail), attempts, clicked,
                       round(time.monotonic() - started, 3), checked_url, tuple(checks))
 
@@ -367,9 +401,14 @@ def write_report(path: Path | None, apps: list[AppUrl], results: list[WakeResult
 
 
 def transient_failure(result: WakeResult) -> bool:
-    if result.status == "http_error":
-        return re.fullmatch(r"HTTP (?:5[0-9]{2}|408|429)", result.detail) is not None
-    return result.status in {"timeout", "body_only"}
+    status, detail = result.status, result.detail
+    if status == "body_only" and result.checks and result.checks[-1].url == result.url:
+        # A rendered body does not make a public 404 or an app exception transient.
+        last_public = result.checks[-1]
+        status, detail = last_public.status, last_public.detail
+    if status == "http_error":
+        return re.fullmatch(r"HTTP (?:5[0-9]{2}|408|429)", detail) is not None
+    return status in {"timeout", "body_only"}
 
 
 def run_checks(args, apps, recheck_urls, visit) -> int:
@@ -451,7 +490,8 @@ def trim(text: str, max_length: int = 400) -> str:
 def main() -> int:
     args = parse_args()
     configured = load_urls(args.urls_file)
-    recheck_urls = {app.url for app in configured[:args.recheck_first]} if not (args.only_url or args.limit) else set()
+    eligible = configured if args.recheck_all else configured[:args.recheck_first]
+    recheck_urls = {app.url for app in eligible} if not (args.only_url or args.limit) else set()
     apps = select_apps(configured, args)
     if args.dry_run:
         print(f"Dry run OK: {len(apps)} active URLs loaded from {args.urls_file}")

@@ -24,10 +24,10 @@
 3. 外枠だけでなく、メイン画面または埋め込まれたアプリ内のStreamlit表示を確認します。
 4. 通常URLの外枠が進まない場合は、同じアプリの本体URL `/~/+/` も確認します。本体側の表示・エラー・タイムアウトを記録し、残り時間で通常URLをもう一度開きます。通常URLが404や認証エラーを直接返した場合は、そこで確認を終えます。通常URLでも表示できたときに成功を記録します。
 5. HTTPエラー、読み込み中、復帰処理中だけの画面は成功扱いにしません。
-6. 接続を閉じ、失敗したアプリがあっても後続へ進みます。個別結果の `checks` には、試行ごとのURL・状態・エラー内容を保存します。本体だけ表示できた場合の `body_only` は巡回失敗に数えます。
-7. Actionsで全件を回り終えた後、先頭の修正版5件で時間切れ、本体だけの表示、HTTP 5xx・408・429が起きた場合に限り、該当する通常URLを各1回、最大30秒再確認します。再確認したアプリの初回結果は `first_visit` に、最終結果は従来の欄に保存します。実行概要には成功数と、再確認で復旧したアプリ・未復旧のアプリを表示します。
+6. 接続を閉じ、次のアプリに進みます。各試行のURL・状態・エラー内容は `checks` に残ります。本体だけ表示できた場合は `body_only` と記録し、失敗に数えます。
+7. Actionsでは登録先を全件巡回してから、通常URLの表示が時間切れになったアプリや、HTTP 408・429・5xxが返ったアプリを再確認します。本体だけ表示できた場合も、最後の通常URLが明確なエラー（404やアプリ例外など）なら対象外です。再確認では該当する通常URLを各1回開き、同じページを最大90秒間観察します。先頭5件だけの手動実行や `--only-url` で絞った実行では、この再確認を行いません。
 
-初回の巡回では、アプリごとの画面移動・復帰ボタン・再試行を合わせて最大180秒待機します。全件巡回後の再確認には、対象アプリごとに追加で最大30秒を使います。
+初回の巡回では、アプリごとの画面移動・復帰ボタン・再試行を合わせて最大180秒待機します。
 既定の180秒では、通常URLの初回と本体の確認に各60秒までを使い、最後の通常URL確認には残り時間を使います。別アプリを同時に大量起動しません。
 復帰ボタン以外の操作、本文変換、版切替、キャッシュ削除、アプリの管理設定変更は行いません。
 
@@ -38,7 +38,7 @@ TakafumiYamauchi側は0・4・8・12・16・20時17分、montainternoadorihistor
 各リポジトリの設定間隔は4時間で、実行を交互に予定しています。時刻はGitHubの混雑で遅れることがあります。
 
 [Actions](https://github.com/TakafumiYamauchi/streamlit/actions/workflows/wake-streamlit-apps.yml) から `Run workflow` を押すと手動実行できます。
-`wake-results` の成果物に成功・失敗と未処理対象が残ります。失敗があれば実行全体も失敗となるので、その対象を調べてください。
+実行概要には初回と最終の成功数、再確認で復旧したアプリ、最終的に失敗したアプリが表示されます。成果物 `wake-results` のJSONでは、再確認したアプリの初回結果を `first_visit` で、最終結果を同じアプリの `status` と `checks` で確認できます。未処理の対象は `unvisited` に残ります。最終結果に失敗があればワークフローも失敗になります。
 
 リポジトリ直下からのローカル確認：
 
@@ -47,11 +47,16 @@ python -m unittest discover -s tests -v
 python streamlit_random_url_opener/playwright_wake/wake_streamlit_apps.py --dry-run
 python -m pip install -r streamlit_random_url_opener/playwright_wake/requirements.txt
 python -m playwright install chromium
-python streamlit_random_url_opener/playwright_wake/wake_streamlit_apps.py --report-file wake-results.json
+python streamlit_random_url_opener/playwright_wake/wake_streamlit_apps.py --recheck-all --report-file wake-results.json
 ```
 
-登録済み1アプリだけ確認する場合は `--only-url https://example.streamlit.app/` を指定します。
-複数ならこの引数を繰り返します。既存の `--randomize-order` と `--limit` も利用できますが、定期実行は追加した修正版5件を最初に確認します。
+登録済みのアプリを1件指定し、通常URLを同じページで最大180秒間続けて確認する例です。途中で本体URLに移動したりページを開き直したりしないため、起動に時間がかかるアプリの確認に使えます。
+
+```bash
+python streamlit_random_url_opener/playwright_wake/wake_streamlit_apps.py --public-only --only-url https://esperanto-cjk-revision-ja-20261017.streamlit.app/
+```
+
+通常URLと本体URLの両方を診断したいときは `--public-only` を外します。複数の登録先を選ぶときは `--only-url` を繰り返します。ローカルでは `--randomize-order` や `--limit` も使えます。定期実行では修正版5件を最初に確認します。
 
 ## 保証できないこと
 

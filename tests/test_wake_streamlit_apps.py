@@ -189,6 +189,14 @@ class WakeTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertGreaterEqual(result.elapsed_seconds, 2)
 
+    def test_manual_public_only_keeps_a_slow_session_for_the_full_budget(self):
+        slow = self.page(['loading'] * 250 + ['ready'])
+        result, context = self.check([slow], public_only=True)
+        self.assertEqual(result.status, 'awake')
+        self.assertEqual([page.url for page in context.created], [self.app.url])
+        self.assertGreaterEqual(result.elapsed_seconds, 125)
+        self.assertLessEqual(result.elapsed_seconds, 180)
+
     def test_navigation_timeout_can_recover_on_the_single_fallback(self):
         result, _ = self.check([self.page(['loading'], navigation_timeout=True), self.page(), self.page()])
         self.assertTrue(result.ok)
@@ -223,6 +231,19 @@ class WakeTests(unittest.TestCase):
         self.assertEqual(result.status, 'body_only')
         self.assertEqual([r.url for r in result.checks], [self.app.url, wake.body_url(self.app.url), self.app.url])
         self.assertEqual([r.detail for r in result.checks], ['HTTP 502', 'observed ready', 'HTTP 404'])
+        self.assertIn('App body rendered', result.detail)
+        self.assertIn('HTTP 404', result.detail)
+        self.assertFalse(wake.transient_failure(result))
+
+    def test_body_only_retry_uses_the_final_public_failure(self):
+        for page, retry in [(self.page(status=503), True), (self.page(status=408), True),
+                            (self.page(status=429), True), (self.page(['loading']), True),
+                            (self.page(['error']), False)]:
+            with self.subTest(status=page.status, retry=retry):
+                result, _ = self.check([self.page(status=503), self.page(), page])
+                self.assertEqual(result.status, 'body_only')
+                self.assertFalse(result.ok)
+                self.assertEqual(wake.transient_failure(result), retry)
 
     def test_body_and_shell_failures_are_recorded_separately(self):
         result, _ = self.check([self.page(['loading']), self.page(status=502), self.page(status=404)])
@@ -287,7 +308,7 @@ class ReportTests(unittest.TestCase):
             self.assertIn('Initial 1/7 → Final 3/7', summary_text)
             self.assertIn('Rechecked 3 · Recovered 2 · Unresolved 4', summary_text)
 
-    def test_fresh_public_check_obeys_one_navigation_and_thirty_second_budget(self):
+    def test_fresh_public_check_obeys_one_navigation_and_ninety_second_budget(self):
         clock = Clock()
         context = Context([Page(clock, [Frame(['loading'], clock)])])
         app = wake.AppUrl('test', 'https://test.streamlit.app/')
@@ -295,7 +316,47 @@ class ReportTests(unittest.TestCase):
             result = wake.wake_app(context, app, args(), BrowserTimeout, public_only=True)
         self.assertEqual(result.status, 'timeout')
         self.assertEqual([check.url for check in result.checks], [app.url])
-        self.assertLessEqual(clock.now, 30.001)
+        self.assertAlmostEqual(clock.now, 90, delta=0.002)
+
+    def test_fresh_public_check_can_recover_after_seventy_seven_seconds(self):
+        clock = Clock()
+        context = Context([Page(clock, [Frame(['loading'] * 154 + ['ready'], clock)])])
+        app = wake.AppUrl('test', 'https://test.streamlit.app/')
+        with patch.object(wake.time, 'monotonic', side_effect=lambda: clock.now):
+            result = wake.wake_app(context, app, args(), BrowserTimeout, public_only=True)
+        self.assertEqual(result.status, 'awake')
+        self.assertEqual([check.url for check in result.checks], [app.url])
+        self.assertGreaterEqual(result.elapsed_seconds, 77)
+
+    def test_recheck_all_revisits_a_late_transient_failure_and_records_both_visits(self):
+        apps = [wake.AppUrl(str(i), f'https://app-{i}.streamlit.app/') for i in range(8)]
+        rechecked = []
+        def visit(app, *, public_only):
+            if public_only:
+                rechecked.append(app)
+                status, detail = 'awake', 'visible'
+            else:
+                status, detail = {'5': ('http_error', 'HTTP 404'), '6': ('error', 'app exception'),
+                                  '7': ('timeout', 'empty shell')}.get(app.name, ('awake', 'visible'))
+            return wake.WakeResult(app.name, app.url, status, detail)
+
+        def run(options, selected, eligible):
+            return wake.run_checks(options, selected, eligible, visit)
+
+        with tempfile.TemporaryDirectory() as directory:
+            urls, report = Path(directory) / 'urls.json', Path(directory) / 'results.json'
+            urls.write_text(json.dumps([{'name': app.name, 'url': app.url} for app in apps]), encoding='utf-8')
+            with patch.object(wake.sys, 'argv', ['wake', '--urls-file', str(urls), '--report-file', str(report),
+                                                '--recheck-all']), patch.object(wake, 'run_browser', side_effect=run), \
+                    patch.dict(wake.os.environ, GITHUB_STEP_SUMMARY=''):
+                self.assertEqual(wake.main(), 1)
+            final = json.loads(report.read_text(encoding='utf-8'))
+        self.assertEqual(rechecked, [apps[7]])
+        self.assertEqual((final['checked'], final['successful']), (8, 6))
+        self.assertFalse(final['results'][5]['ok'])
+        self.assertFalse(final['results'][6]['ok'])
+        self.assertEqual(final['results'][7]['first_visit']['detail'], 'empty shell')
+        self.assertEqual(final['results'][7]['status'], 'awake')
 
     def test_recovered_only_outage_succeeds_and_filtered_runs_skip_rechecks(self):
         app = wake.AppUrl('test', 'https://test.streamlit.app/')
@@ -307,12 +368,13 @@ class ReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'urls.json'
             path.write_text(json.dumps([{'name':app.name, 'url':app.url}]), encoding='utf-8')
-            for selection in (['--limit', '1'], ['--only-url', app.url]):
-                with self.subTest(selection=selection), patch.object(wake.sys, 'argv',
-                        ['wake', '--urls-file', str(path), '--recheck-first', '5', *selection]), \
-                        patch.object(wake, 'run_browser', return_value=0) as run:
-                    self.assertEqual(wake.main(), 0)
-                    self.assertEqual(run.call_args.args[2], set())
+            for option in (['--recheck-first', '5'], ['--recheck-all']):
+                for selection in (['--limit', '1'], ['--only-url', app.url]):
+                    with self.subTest(option=option, selection=selection), patch.object(wake.sys, 'argv',
+                            ['wake', '--urls-file', str(path), *option, *selection]), \
+                            patch.object(wake, 'run_browser', return_value=0) as run:
+                        self.assertEqual(wake.main(), 0)
+                        self.assertEqual(run.call_args.args[2], set())
 
     def test_partial_report_names_unvisited_and_final_report_records_failures(self):
         apps = [wake.AppUrl('a', 'https://a.streamlit.app/'), wake.AppUrl('b', 'https://b.streamlit.app/')]

@@ -33,9 +33,9 @@
 
 ## 定期実行と手動確認
 
-このリポジトリのUTCスケジュールは `17 */4 * * *` です。
-TakafumiYamauchi側は0・4・8・12・16・20時17分、montainternoadorihistorion側は2・6・10・14・18・22時29分。
-各リポジトリの設定間隔は4時間で、実行を交互に予定しています。時刻はGitHubの混雑で遅れることがあります。
+このリポジトリの巡回予定は日本時間の **02:23、06:23、10:23、14:23、18:23、22:23** です。GitHub Actions では各時刻を UTC の個別の `cron` 式で指定します。
+4系統がそれぞれ4時間おきに1日6回、全体で約1時間おきに巡回する設定です。GitHub側の混雑により、実際の開始が遅れたり、実行が抜けたりすることがあります。
+定期実行の確認には Actions の `event:schedule` を使います。手動実行（`workflow_dispatch`）は集計から除外します。
 
 [Actions](https://github.com/TakafumiYamauchi/streamlit/actions/workflows/wake-streamlit-apps.yml) から `Run workflow` を押すと手動実行できます。
 実行概要には初回と最終の成功数、再確認で復旧したアプリ、最終的に失敗したアプリが表示されます。成果物 `wake-results` のJSONでは、再確認したアプリの初回結果を `first_visit` で、最終結果を同じアプリの `status` と `checks` で確認できます。未処理の対象は `unvisited` に残ります。最終結果に失敗があればワークフローも失敗になります。
